@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0b1c33">
+<title>Hot / Cold</title>
+<style>
+  :root{
+    --bg:#0b1c33;
+    --fg:#f5f8ff;
+    --dim:rgba(245,248,255,.55);
+    --accent:#ffffff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%}
+  body{
+    background:var(--bg);
+    color:var(--fg);
+    font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    display:flex;flex-direction:column;
+    height:100dvh;
+    padding:max(16px,env(safe-area-inset-top)) 20px max(20px,env(safe-area-inset-bottom));
+    transition:background 1.2s linear;
+    overflow:hidden;
+    user-select:none;
+  }
+  header{display:flex;justify-content:space-between;align-items:baseline}
+  header h1{font-size:14px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+  #status{font-size:12px;color:var(--dim);text-align:right;max-width:55%}
+
+  main{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:6px;text-align:center}
+  #distance{
+    font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+    font-size:clamp(64px,26vw,120px);
+    font-weight:700;line-height:1;
+    font-variant-numeric:tabular-nums;
+  }
+  #unit{font-size:18px;color:var(--dim);letter-spacing:.08em}
+  #accuracy{font-size:13px;color:var(--dim);margin-top:10px}
+  #temp{font-size:13px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim);margin-top:4px}
+
+  #target{font-size:12px;color:var(--dim);text-align:center;font-family:ui-monospace,Menlo,monospace;word-break:break-all;margin-bottom:14px}
+
+  .buttons{display:flex;gap:12px}
+  button{
+    flex:1;
+    font-size:18px;font-weight:600;letter-spacing:.04em;
+    padding:18px 0;border-radius:16px;border:2px solid rgba(255,255,255,.28);
+    background:rgba(255,255,255,.10);color:var(--fg);
+    touch-action:manipulation;
+  }
+  button:active{background:rgba(255,255,255,.25)}
+  button:disabled{opacity:.35}
+  #startBtn.running{border-color:rgba(255,255,255,.6)}
+
+  #error{
+    background:rgba(255,80,80,.14);border:1px solid rgba(255,120,120,.5);
+    border-radius:12px;padding:14px;font-size:14px;line-height:1.5;margin:12px 0;
+    display:none;
+  }
+  #error code{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all}
+</style>
+</head>
+<body>
+  <header>
+    <h1>Hot / Cold</h1>
+    <div id="status">idle</div>
+  </header>
+
+  <main>
+    <div id="distance">—</div>
+    <div id="unit">meters</div>
+    <div id="accuracy"></div>
+    <div id="temp"></div>
+  </main>
+
+  <div id="error"></div>
+  <div id="target"></div>
+
+  <div class="buttons">
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+<script>
+(() => {
+  // ---------- Target from URL ----------
+  const q = new URLSearchParams(location.search);
+  const lat = parseFloat(q.get('lat') ?? q.get('latitude'));
+  const lon = parseFloat(q.get('lon') ?? q.get('lng') ?? q.get('longitude'));
+  const hasTarget = Number.isFinite(lat) && Number.isFinite(lon)
+                    && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+
+  const $ = id => document.getElementById(id);
+  const distEl = $('distance'), accEl = $('accuracy'), tempEl = $('temp'),
+        statusEl = $('status'), errEl = $('error'), targetEl = $('target'),
+        startBtn = $('startBtn'), stopBtn = $('stopBtn');
+
+  // Chrome never grants geolocation to file:// or content:// pages.
+  if (location.protocol === 'file:' || location.protocol === 'content:') {
+    errEl.style.display = 'block';
+    errEl.innerHTML = 'Chrome blocks GPS access for pages opened directly from a file. ' +
+      'Serve this page over HTTPS or from <code>http://localhost</code> ' +
+      '(e.g. in Termux: <code>python -m http.server 8080</code>).';
+    startBtn.disabled = true;
+  } else if (hasTarget) {
+    targetEl.textContent = `target ${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+  } else {
+    errEl.style.display = 'block';
+    errEl.innerHTML = 'No target coordinates in the URL.<br>Add them like:<br>' +
+      `<code>${location.origin}${location.pathname}?lat=51.2194&amp;lon=4.4025</code>`;
+    startBtn.disabled = true;
+  }
+
+  // ---------- Distance (haversine) ----------
+  function haversine(lat1, lon1, lat2, lon2) {
+    const R = 6371000, toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat/2)**2 +
+              Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+
+  // ---------- Audio ----------
+  let audioCtx = null, contOsc = null, contGain = null;
+  let beepTimer = null, running = false, currentDist = null;
+
+  const BEEP_MS = 90;        // length of one short beep
+  const FREQ = 880;          // beep pitch
+  const MAX_GAP = 1600;      // silence between beeps at >= 100 m
+  const MIN_GAP = 80;        // silence just above 1 m
+
+  function ensureAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  }
+
+  function playBeep() {
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = FREQ;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.6, t + 0.01);
+    g.gain.setValueAtTime(0.6, t + BEEP_MS/1000 - 0.02);
+    g.gain.linearRampToValueAtTime(0, t + BEEP_MS/1000);
+    osc.connect(g).connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + BEEP_MS/1000 + 0.01);
+  }
+
+  function gapForDistance(d) {
+    // Clamp to [1, 100] and map log10(d) in [0..2] -> [MIN_GAP..MAX_GAP]
+    const c = Math.min(Math.max(d, 1), 100);
+    const f = Math.log10(c) / 2;           // 0 at 1 m, 1 at 100 m
+    return MIN_GAP + f * (MAX_GAP - MIN_GAP);
+  }
+
+  function startContinuous() {
+    if (contOsc) return;
+    contOsc = audioCtx.createOscillator();
+    contGain = audioCtx.createGain();
+    contOsc.type = 'sine';
+    contOsc.frequency.value = FREQ;
+    contGain.gain.setValueAtTime(0, audioCtx.currentTime);
+    contGain.gain.linearRampToValueAtTime(0.6, audioCtx.currentTime + 0.05);
+    contOsc.connect(contGain).connect(audioCtx.destination);
+    contOsc.start();
+  }
+
+  function stopContinuous() {
+    if (!contOsc) return;
+    const t = audioCtx.currentTime;
+    contGain.gain.cancelScheduledValues(t);
+    contGain.gain.setValueAtTime(contGain.gain.value, t);
+    contGain.gain.linearRampToValueAtTime(0, t + 0.05);
+    contOsc.stop(t + 0.08);
+    contOsc = null; contGain = null;
+  }
+
+  function beepLoop() {
+    if (!running) return;
+    if (currentDist == null) {           // no fix yet: wait quietly
+      beepTimer = setTimeout(beepLoop, 300);
+      return;
+    }
+    if (currentDist < 1) {               // continuous tone
+      startContinuous();
+      beepTimer = setTimeout(beepLoop, 200);
+      return;
+    }
+    stopContinuous();
+    playBeep();
+    beepTimer = setTimeout(beepLoop, BEEP_MS + gapForDistance(currentDist));
+  }
+
+  // ---------- Visual hot/cold ----------
+  function updateBackground(d) {
+    // hue 215 (cold blue) at >=150 m -> hue 6 (hot red) at <=1 m, log scale
+    const c = Math.min(Math.max(d, 1), 150);
+    const f = Math.log10(c) / Math.log10(150);   // 0 hot .. 1 cold
+    const hue = 6 + f * (215 - 6);
+    document.body.style.background = `hsl(${hue} 62% 22%)`;
+    tempEl.textContent =
+      d < 1   ? 'boiling' :
+      d < 5   ? 'very hot' :
+      d < 20  ? 'hot' :
+      d < 50  ? 'warm' :
+      d < 100 ? 'cool' : 'cold';
+  }
+
+  function formatDist(d) {
+    if (d >= 1000) return (d/1000).toFixed(2) + ' km';
+    if (d >= 100)  return Math.round(d) + '';
+    if (d >= 10)   return d.toFixed(1);
+    return d.toFixed(2);
+  }
+
+  // ---------- Geolocation ----------
+  let watchId = null, wakeLock = null;
+
+  async function requestWakeLock() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); }
+    catch (e) { /* not critical */ }
+  }
+
+  function onPos(pos) {
+    const { latitude, longitude, accuracy } = pos.coords;
+    currentDist = haversine(latitude, longitude, lat, lon);
+    const d = currentDist;
+    distEl.textContent = d >= 1000 ? formatDist(d) : formatDist(d);
+    $('unit').textContent = d >= 1000 ? '' : 'meters';
+    accEl.textContent = `±${Math.round(accuracy)} m accuracy`;
+    statusEl.textContent = 'tracking';
+    updateBackground(d);
+  }
+
+  function onErr(err) {
+    statusEl.textContent = 'GPS error';
+    errEl.style.display = 'block';
+    errEl.textContent =
+      err.code === 1 ? 'Location permission denied. Allow location access for this site and try again.' :
+      err.code === 2 ? 'Position unavailable. Make sure GPS is on and you are outdoors.' :
+                       'Location request timed out. Trying again…';
+  }
+
+  startBtn.addEventListener('click', () => {
+    if (running) return;
+    ensureAudio();
+    playBeep();                          // confirm sound works (user gesture)
+    running = true;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    startBtn.classList.add('running');
+    statusEl.textContent = 'waiting for GPS…';
+    errEl.style.display = 'none';
+    watchId = navigator.geolocation.watchPosition(onPos, onErr, {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 15000
+    });
+    requestWakeLock();
+    beepLoop();
+  });
+
+  stopBtn.addEventListener('click', () => {
+    running = false;
+    clearTimeout(beepTimer);
+    stopContinuous();
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    if (wakeLock) { wakeLock.release().catch(()=>{}); wakeLock = null; }
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    startBtn.classList.remove('running');
+    statusEl.textContent = 'stopped';
+  });
+
+  // Re-acquire wake lock when returning to the tab
+  document.addEventListener('visibilitychange', () => {
+    if (running && document.visibilityState === 'visible') {
+      requestWakeLock();
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    }
+  });
+})();
+</script>
+</body>
+</html>
