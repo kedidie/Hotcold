@@ -7,7 +7,7 @@ No build step, no dependencies, no backend. Just one HTML file.
 ## Play it
 
 ```
-https://kedidie.github.io/hotcold/hot-cold.html?lat=<LAT>&lon=<LON>
+https://kedidie.github.io/Hotcold/hot-cold.html?lat=<LAT>&lon=<LON>
 ```
 
 Then press **Start**, allow location access, and start walking.
